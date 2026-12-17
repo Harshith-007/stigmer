@@ -9,6 +9,7 @@
 // 400 while the server keeps serving. Token validation is never performed
 // here — presence is the only check; the backend decides.
 
+import { createServer as createNetServer, type AddressInfo, type Server as NetServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Config } from "../config";
@@ -18,12 +19,26 @@ import { httpHandler, serveHttp } from "../server";
 configureLogger({ level: "error", format: "text" });
 
 let port: number;
+let backend: NetServer;
+let backendAddress: string;
 let controller: AbortController;
 let serving: Promise<void>;
 
 beforeAll(async () => {
+  // Own the unavailable backend: bind to an OS-assigned free port and
+  // immediately close every connection so /ready observes a failed hop.
+  backend = createNetServer((socket) => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    backend.once("error", reject);
+    backend.listen(0, "127.0.0.1", () => {
+      backend.off("error", reject);
+      backendAddress = `127.0.0.1:${(backend.address() as AddressInfo).port}`;
+      resolve();
+    });
+  });
+
   const cfg: Config = {
-    stigmerServerAddress: "localhost:7234",
+    stigmerServerAddress: backendAddress,
     apiKey: "",
     transport: "http",
     roster: "full",
@@ -62,6 +77,9 @@ beforeAll(async () => {
 afterAll(async () => {
   controller.abort();
   await serving;
+  await new Promise<void>((resolve, reject) =>
+    backend.close((error) => (error ? reject(error) : resolve())),
+  );
 });
 
 const base = () => `http://127.0.0.1:${port}`;
@@ -89,8 +107,8 @@ describe("HTTP transport hardening + OAuth discovery", () => {
   });
 
   it("reports unready on /ready when the backend hop is down (no auth required)", async () => {
-    // The suite's backend address points at nothing — exactly the failure
-    // class /ready exists to expose while /health stays green (oss#316).
+    // The suite's backend is a test-owned TCP listener that immediately
+    // closes connections — exactly the failure class /ready exposes (oss#316).
     const res = await fetch(`${base()}/ready`);
     expect(res.status).toBe(503);
     const body = (await res.json()) as { status: string; reason?: string };
