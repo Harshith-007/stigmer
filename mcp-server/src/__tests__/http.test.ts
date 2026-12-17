@@ -9,6 +9,9 @@
 // 400 while the server keeps serving. Token validation is never performed
 // here — presence is the only check; the backend decides.
 
+import { createServer, type Server } from "node:net";
+import type { AddressInfo } from "node:net";
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Config } from "../config";
@@ -20,10 +23,18 @@ configureLogger({ level: "error", format: "text" });
 let port: number;
 let controller: AbortController;
 let serving: Promise<void>;
+let unavailableBackend: Server;
 
 beforeAll(async () => {
+  unavailableBackend = createServer((socket) => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    unavailableBackend.once("error", reject);
+    unavailableBackend.listen(0, "127.0.0.1", resolve);
+  });
+  const backendPort = (unavailableBackend.address() as AddressInfo).port;
+
   const cfg: Config = {
-    stigmerServerAddress: "localhost:7234",
+    stigmerServerAddress: `127.0.0.1:${backendPort}`,
     apiKey: "",
     transport: "http",
     roster: "full",
@@ -62,6 +73,7 @@ beforeAll(async () => {
 afterAll(async () => {
   controller.abort();
   await serving;
+  await new Promise<void>((resolve) => unavailableBackend.close(() => resolve()));
 });
 
 const base = () => `http://127.0.0.1:${port}`;
@@ -89,8 +101,9 @@ describe("HTTP transport hardening + OAuth discovery", () => {
   });
 
   it("reports unready on /ready when the backend hop is down (no auth required)", async () => {
-    // The suite's backend address points at nothing — exactly the failure
-    // class /ready exists to expose while /health stays green (oss#316).
+    // The backend address points at a test-owned TCP listener that closes
+    // each connection immediately, keeping /ready unready while /health
+    // stays green (oss#316).
     const res = await fetch(`${base()}/ready`);
     expect(res.status).toBe(503);
     const body = (await res.json()) as { status: string; reason?: string };
